@@ -8,6 +8,7 @@ import re
 import ssl
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -46,14 +47,6 @@ def _base_url() -> str:
     return os.getenv("GIGACHAT_BASE_URL", "https://api.giga.chat/v1").rstrip("/")
 
 
-def _ssl_param():
-    """GIGACHAT_VERIFY_SSL=0 отключает проверку (небезопасно, только для проверки),
-    иначе общий контекст из tls.py (certifi + сертификат Минцифры из GIGACHAT_CA_BUNDLE)."""
-    if os.getenv("GIGACHAT_VERIFY_SSL", "1") == "0":
-        return False
-    return tls.context()
-
-
 async def _get_token(session) -> str | None:
     """Токен доступа живёт 30 минут: кэшируем и обновляем за минуту до конца."""
     global _token, _token_exp
@@ -67,21 +60,27 @@ async def _get_token(session) -> str | None:
             "Authorization": f"Basic {_key()}",
         }
         scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
-        async with session.post(OAUTH_URL, data={"scope": scope}, headers=headers, ssl=_ssl_param()) as resp:
+        async with session.post(
+            OAUTH_URL, data={"scope": scope}, headers=headers, ssl=tls.context(), allow_redirects=False,
+        ) as resp:
             if resp.status != 200:
-                log.warning("GigaChat: не удалось получить токен, HTTP %s: %s", resp.status, (await resp.text())[:300])
+                log.warning("GigaChat: не удалось получить токен, HTTP %s", resp.status)
                 return None
             data = await resp.json()
-        _token = data.get("access_token")
+        token = data.get("access_token")
+        if not isinstance(token, str) or not token:
+            return None
         exp = float(data.get("expires_at") or 0)
         exp = exp / 1000 if exp > 1e11 else exp  # API может отдавать миллисекунды
         _token_exp = exp or time.time() + 25 * 60
+        _token = token
         return _token
 
 
-def _reset_token():
+def _reset_token(invalid_token: str):
     global _token
-    _token = None
+    if _token == invalid_token:
+        _token = None
 
 
 async def _generate(prompt: str, max_tokens: int = 3000) -> str | None:
@@ -98,13 +97,19 @@ async def _generate(prompt: str, max_tokens: int = 3000) -> str | None:
     url = f"{_base_url()}/chat/completions"
     timeout = aiohttp.ClientTimeout(total=90)
     try:
+        endpoint = urlsplit(url)
+        if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
+            log.error("GIGACHAT_BASE_URL должен быть HTTPS-адресом без учётных данных.")
+            return None
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for attempt in range(3):
                 token = await _get_token(session)
                 if not token:
                     return None
                 headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-                async with session.post(url, json=body, headers=headers, ssl=_ssl_param()) as resp:
+                async with session.post(
+                    url, json=body, headers=headers, ssl=tls.context(), allow_redirects=False,
+                ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         try:
@@ -112,20 +117,22 @@ async def _generate(prompt: str, max_tokens: int = 3000) -> str | None:
                             if choice.get("finish_reason") == "blacklist":
                                 log.info("GigaChat отклонил запрос (фильтр контента)")
                                 return None
-                            return choice["message"]["content"] or None
-                        except (KeyError, IndexError, TypeError):
+                            content = choice["message"]["content"]
+                            return content if isinstance(content, str) and content else None
+                        except (KeyError, IndexError, TypeError, AttributeError):
                             log.warning("GigaChat: неожиданный ответ")
                             return None
-                    err = (await resp.text())[:300]
                     if resp.status == 401 and attempt < 2:
-                        _reset_token()  # токен протух: получим новый
+                        _reset_token(token)
                         continue
                     if resp.status in (429, 500, 503) and attempt < 2:
                         log.warning("GigaChat HTTP %s, повтор через паузу", resp.status)
                         await asyncio.sleep(5 * (attempt + 1))
                         continue
-                    log.warning("GigaChat HTTP %s: %s", resp.status, err)
+                    log.warning("GigaChat HTTP %s", resp.status)
                     return None
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        log.warning("GigaChat: некорректный адрес или ответ API")
     except (aiohttp.ClientError, asyncio.TimeoutError, ssl.SSLError, OSError) as e:
         if "CERTIFICATE_VERIFY_FAILED" in str(e):
             log.error(
@@ -133,7 +140,7 @@ async def _generate(prompt: str, max_tokens: int = 3000) -> str | None:
                 "и укажите путь к нему в .env: GIGACHAT_CA_BUNDLE=russian_trusted_root_ca_pem.crt"
             )
         else:
-            log.exception("GigaChat: сетевая ошибка")
+            log.warning("GigaChat: сетевая ошибка (%s)", type(e).__name__)
     return None
 
 
@@ -153,7 +160,7 @@ async def pick_and_summarize(items: list[dict], topics: list[str], limit: int):
     if not items:
         return []
     lines = [
-        f"{n}. [{it['source']}] {it['title']} {('— ' + it['summary'][:160]) if it['summary'] else ''}".strip()
+        f"{n}. [{it['source'][:60]}] {it['title'][:240]} {('— ' + it['summary'][:160]) if it['summary'] else ''}".strip()
         for n, it in enumerate(items, 1)
     ]
     topics_txt = ", ".join(topics) if topics else "любые самые важные новости"
@@ -179,16 +186,17 @@ async def pick_and_summarize(items: list[dict], topics: list[str], limit: int):
             continue
         try:
             idx = int(row["i"]) - 1
-        except (KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError, OverflowError):
             continue
         if not 0 <= idx < len(items) or idx in used:
             continue
         used.add(idx)
         item = dict(items[idx])
-        summary = str(row.get("summary", "")).strip()
+        value = row.get("summary")
+        summary = value.strip() if isinstance(value, str) else ""
         if summary:
             item["summary"] = summary
         chosen.append(item)
         if len(chosen) >= limit:
             break
-    return chosen
+    return chosen if chosen or not data else None

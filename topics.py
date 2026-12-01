@@ -13,6 +13,20 @@ PRESETS = {
 
 _LOWER = {name.lower(): stems for name, stems in PRESETS.items()}
 
+TOPIC_LIMIT = 10
+TOPIC_LENGTH = 40
+
+
+def normalize(values: list[str], limit: int = TOPIC_LIMIT) -> list[str]:
+    topics: dict[str, str] = {}
+    for value in values:
+        clean = " ".join(value.split())[:TOPIC_LENGTH].strip()
+        if clean:
+            topics.setdefault(clean.casefold(), clean)
+        if len(topics) >= limit:
+            break
+    return list(topics.values())
+
 
 def expand(topics: list[str]) -> list[str]:
     """Названия готовых тем превращает в набор основ, остальные слова оставляет как есть."""

@@ -1,0 +1,8 @@
+aiogram>=3.34
+aiohttp>=3.9
+certifi
+aiosqlite>=0.20
+feedparser>=6.0
+apscheduler>=3.10,<4
+python-dotenv>=1.0
+tzdata

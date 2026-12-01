@@ -5,6 +5,7 @@ import os
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
@@ -23,7 +24,7 @@ async def main():
 
     await db.init_db()
     bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp.include_router(router)
 
     await bot.set_my_commands([
@@ -31,15 +32,17 @@ async def main():
         BotCommand(command="digest", description="Получить подборку сейчас"),
         BotCommand(command="search", description="Найти новости в интернете"),
         BotCommand(command="settings", description="Текущие настройки"),
+        BotCommand(command="at", description="Время ежедневной рассылки"),
+        BotCommand(command="privacy", description="Мои данные и удаление"),
         BotCommand(command="help", description="Список команд"),
     ])
 
     scheduler = AsyncIOScheduler()
-    scheduler.add_job(tick, "interval", minutes=5, args=[bot])
+    scheduler.add_job(tick, "interval", minutes=5, args=[bot], max_instances=1, coalesce=True)
     scheduler.start()
 
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, tasks_concurrency_limit=24, close_bot_session=False)
     finally:
         scheduler.shutdown(wait=False)
         await bot.session.close()

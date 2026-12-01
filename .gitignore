@@ -1,4 +1,10 @@
 .env
+.env.*
+!.env.example
 .venv/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 __pycache__/
+.DS_Store
